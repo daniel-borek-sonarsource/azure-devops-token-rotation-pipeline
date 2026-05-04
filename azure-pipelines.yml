@@ -1,0 +1,153 @@
+trigger: none
+
+pool:
+  name: self-hosted-pool
+
+variables:
+  - group: pat-rotation
+  - name: ADO_ORG
+    value: mysqe-org
+  - name: PAT_DISPLAY_NAME
+    value: rotation-test-code-read-write
+  - name: PAT_SCOPE
+    value: vso.code_write
+  - name: PAT_VALIDITY_DAYS
+    value: 180
+
+steps:
+  - bash: |
+      set -euo pipefail
+
+      RESPONSE=$(curl -s -X POST \
+        "https://login.microsoftonline.com/${ENTRA_TENANT_ID}/oauth2/v2.0/token" \
+        -d "client_id=${ENTRA_CLIENT_ID}" \
+        -d "client_secret=${ENTRA_CLIENT_SECRET}" \
+        -d "refresh_token=${ENTRA_REFRESH_TOKEN}" \
+        -d "grant_type=refresh_token" \
+        -d "scope=499b84ac-1321-427f-aa17-267ca6975798/.default")
+
+      ACCESS_TOKEN=$(echo "$RESPONSE" | jq -r '.access_token')
+
+      if [ -z "$ACCESS_TOKEN" ] || [ "$ACCESS_TOKEN" = "null" ]; then
+        echo "##[error]Failed to obtain Entra access token."
+        echo "$RESPONSE" | jq .
+        exit 1
+      fi
+
+      echo "Entra access token obtained successfully."
+      echo "##vso[task.setvariable variable=ENTRA_ACCESS_TOKEN;issecret=true]$ACCESS_TOKEN"
+    displayName: 'Get Entra Access Token'
+    env:
+      ENTRA_TENANT_ID: $(ENTRA_TENANT_ID)
+      ENTRA_CLIENT_ID: $(ENTRA_CLIENT_ID)
+      ENTRA_CLIENT_SECRET: $(ENTRA_CLIENT_SECRET)
+      ENTRA_REFRESH_TOKEN: $(ENTRA_REFRESH_TOKEN)
+
+  - bash: |
+      set -euo pipefail
+
+      RESPONSE=$(curl -s \
+        -H "Authorization: Bearer ${ENTRA_ACCESS_TOKEN}" \
+        "https://vssps.dev.azure.com/${ADO_ORG}/_apis/tokens/pats?api-version=7.1-preview.1")
+
+      OLD_AUTH_ID=$(echo "$RESPONSE" | jq -r \
+        --arg name "${PAT_DISPLAY_NAME}" \
+        '.patTokens[] | select(.displayName == $name) | .authorizationId' \
+        | head -1)
+
+      if [ -n "$OLD_AUTH_ID" ] && [ "$OLD_AUTH_ID" != "null" ]; then
+        echo "Found existing PAT with authorizationId: $OLD_AUTH_ID"
+        echo "##vso[task.setvariable variable=OLD_AUTH_ID]$OLD_AUTH_ID"
+      else
+        echo "No existing PAT found with name '${PAT_DISPLAY_NAME}'. A new one will be created."
+        echo "##vso[task.setvariable variable=OLD_AUTH_ID]"
+      fi
+    displayName: 'Find Existing PAT'
+    env:
+      ENTRA_ACCESS_TOKEN: $(ENTRA_ACCESS_TOKEN)
+      ADO_ORG: $(ADO_ORG)
+      PAT_DISPLAY_NAME: $(PAT_DISPLAY_NAME)
+
+  - bash: |
+      set -euo pipefail
+
+      VALID_TO=$(date -u -d "+${PAT_VALIDITY_DAYS} days" +"%Y-%m-%dT%H:%M:%S.000Z")
+
+      RESPONSE=$(curl -s -X POST \
+        -H "Authorization: Bearer ${ENTRA_ACCESS_TOKEN}" \
+        -H "Content-Type: application/json" \
+        "https://vssps.dev.azure.com/${ADO_ORG}/_apis/tokens/pats?api-version=7.1-preview.1" \
+        -d "{
+          \"displayName\": \"${PAT_DISPLAY_NAME}\",
+          \"scope\": \"${PAT_SCOPE}\",
+          \"validTo\": \"${VALID_TO}\",
+          \"allOrgs\": false
+        }")
+
+      NEW_PAT=$(echo "$RESPONSE" | jq -r '.patToken.token')
+      PAT_ERROR=$(echo "$RESPONSE" | jq -r '.patTokenError')
+
+      if [ -z "$NEW_PAT" ] || [ "$NEW_PAT" = "null" ] || [ "$PAT_ERROR" != "none" ]; then
+        echo "##[error]Failed to create new PAT. Error: $PAT_ERROR"
+        echo "$RESPONSE" | jq .
+        exit 1
+      fi
+
+      echo "New PAT created successfully (expires: $VALID_TO)."
+      echo "##vso[task.setvariable variable=NEW_PAT;issecret=true]$NEW_PAT"
+    displayName: 'Create New PAT'
+    env:
+      ENTRA_ACCESS_TOKEN: $(ENTRA_ACCESS_TOKEN)
+      ADO_ORG: $(ADO_ORG)
+      PAT_DISPLAY_NAME: $(PAT_DISPLAY_NAME)
+      PAT_SCOPE: $(PAT_SCOPE)
+      PAT_VALIDITY_DAYS: $(PAT_VALIDITY_DAYS)
+
+  - bash: |
+      set -euo pipefail
+
+      HTTP_CODE=$(curl -s -o /tmp/sq_response.txt -w "%{http_code}" \
+        -X POST \
+        -u "${SQ_TOKEN}:" \
+        "${SQ_URL}/api/alm_settings/update_azure" \
+        -d "key=mysqe-org" \
+        -d "personalAccessToken=${NEW_PAT}" \
+        -d "url=https://dev.azure.com/mysqe-org")
+
+      if [ "$HTTP_CODE" -ne 200 ] && [ "$HTTP_CODE" -ne 204 ]; then
+        echo "##[error]Failed to update SonarQube ALM settings. HTTP status: $HTTP_CODE"
+        cat /tmp/sq_response.txt
+        exit 1
+      fi
+
+      echo "SonarQube ALM settings updated successfully."
+    displayName: 'Update SonarQube'
+    env:
+      NEW_PAT: $(NEW_PAT)
+      SQ_TOKEN: $(SQ_TOKEN)
+      SQ_URL: $(SQ_URL)
+
+  - bash: |
+      set -euo pipefail
+
+      if [ -z "${OLD_AUTH_ID}" ]; then
+        echo "No old PAT to revoke. Done."
+        exit 0
+      fi
+
+      HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+        -X DELETE \
+        -H "Authorization: Bearer ${ENTRA_ACCESS_TOKEN}" \
+        "https://vssps.dev.azure.com/${ADO_ORG}/_apis/tokens/pats?authorizationId=${OLD_AUTH_ID}&api-version=7.1-preview.1")
+
+      if [ "$HTTP_CODE" -ne 200 ] && [ "$HTTP_CODE" -ne 204 ]; then
+        echo "##[warning]Failed to revoke old PAT (HTTP $HTTP_CODE). The new PAT is active and SonarQube is updated, but the old token was not revoked."
+        exit 0
+      fi
+
+      echo "Old PAT revoked successfully."
+    displayName: 'Revoke Old PAT'
+    env:
+      ENTRA_ACCESS_TOKEN: $(ENTRA_ACCESS_TOKEN)
+      OLD_AUTH_ID: $(OLD_AUTH_ID)
+      ADO_ORG: $(ADO_ORG)
